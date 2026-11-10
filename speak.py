@@ -74,6 +74,7 @@ WAKE_NOISE_WINDOW_SECONDS = 3.0
 WAKE_NOISE_CALIBRATION_SECONDS = 0.5
 WAKE_NOISE_RATIO = 2.5
 DEFAULT_DAILY_START_TIMES = tuple(dt.time(hour=hour) for hour in range(13, 21))
+DAILY_MODE_ANCHOR_DATE = dt.date(2026, 11, 10)
 DEFAULT_SCHEDULED_RESPONSE_TIMEOUT_SECONDS = 60.0
 DEFAULT_DAILY_PRACTICE_MIN_SECONDS = 60.0
 DAILY_START_CATCH_UP_SECONDS = 60.0
@@ -235,6 +236,11 @@ def next_scheduled_occurrence(now, scheduled_times):
     if not scheduled_times:
         raise ValueError("at least one scheduled time is required")
     return min(next_daily_occurrence(now, item) for item in scheduled_times)
+
+
+def scheduled_session_mode(day):
+    """Alternate by local calendar date, starting with mimic on the anchor day."""
+    return "mimic" if (day - DAILY_MODE_ANCHOR_DATE).days % 2 == 0 else "prompt"
 
 
 def load_daily_practice_date(path=DAILY_PRACTICE_STATE_PATH):
@@ -1023,7 +1029,7 @@ class AudioLoop:
                 level="warning",
             )
         self._status(
-            "daily normal-mode practice completed; "
+            "daily practice completed; "
             "remaining automatic starts are disabled for today"
         )
 
@@ -1035,7 +1041,7 @@ class AudioLoop:
 
     def _maybe_mark_daily_practice_complete(self):
         if (
-            self._session_mode != "prompt"
+            self._session_mode not in {"prompt", "mimic"}
             or not self._session_user_responded
             or self._session_active_started_at <= 0.0
         ):
@@ -1933,8 +1939,9 @@ class AudioLoop:
         now = dt.datetime.now().astimezone()
         next_run = next_scheduled_occurrence(now, self.daily_start_times)
         self._status(
-            "daily normal session scheduled for "
-            f"{next_run.isoformat(timespec='minutes')}"
+            "daily session scheduled for "
+            f"{next_run.isoformat(timespec='minutes')}; "
+            f"session_mode={scheduled_session_mode(next_run.date())}"
         )
 
         while self.running:
@@ -1956,11 +1963,12 @@ class AudioLoop:
                     "complete; skipping automatic start"
                 )
             elif self.state == "idle":
+                session_mode = scheduled_session_mode(scheduled_for.date())
                 self._status(
-                    "daily start time reached; starting normal conversation"
+                    f"daily start time reached; starting session_mode={session_mode}"
                 )
                 await self.control_queue.put(
-                    ("wake", "prompt", "daily-schedule")
+                    ("wake", session_mode, "daily-schedule")
                 )
             else:
                 self._status(
@@ -2226,7 +2234,7 @@ class AudioLoop:
                 self._start_session_task(
                     session_tasks, self.monitor_session_health(), "monitor_session_health"
                 )
-                if session_mode == "prompt":
+                if session_mode in {"prompt", "mimic"}:
                     self._start_session_task(
                         session_tasks,
                         self.monitor_daily_practice_completion(),
@@ -2550,7 +2558,7 @@ if __name__ == "__main__":
         default=None,
         metavar="HH:MM",
         help=(
-            "Add another local time for automatic normal conversation start. "
+            "Add another local time for automatic daily practice. "
             "The default schedule runs every hour from 13:00 through 20:00."
         ),
     )
@@ -2575,7 +2583,7 @@ if __name__ == "__main__":
         default=DEFAULT_DAILY_PRACTICE_MIN_SECONDS,
         metavar="SECONDS",
         help=(
-            "Normal-mode conversation duration that completes today's practice "
+            "Normal or mimic conversation duration that completes today's practice "
             "after a user response. Defaults to 60 seconds."
         ),
     )

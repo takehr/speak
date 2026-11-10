@@ -72,14 +72,24 @@ index. To override it from PowerShell, pass additional arguments:
 
 ### hourly afternoon conversations
 
-While the app is running, it automatically starts the normal daily-prompt
-conversation every hour at `13:00`, `14:00`, `15:00`, `16:00`, `17:00`,
-`18:00`, `19:00`, and `20:00` in the computer's local time. After Gemini
+While the app is running, it automatically starts daily practice every hour
+at `13:00`, `14:00`, `15:00`, `16:00`, `17:00`, `18:00`, `19:00`, and `20:00`
+in the computer's local time. The practice mode alternates by calendar day:
+
+- November 10, 2026: mimic mode (`mimic`), where Gemini gives a model answer
+  first and the user imitates it, with feedback and retries.
+- November 11, 2026: normal conversation (`prompt`), where the user answers
+  Gemini's questions in their own words.
+- November 12 onward: repeat the two-day cycle.
+
+The date determines the mode, so all starts on the same day use the same mode,
+including after a restart. Missing a day does not shift the calendar cycle.
+Manual wake phrases continue to select their corresponding modes. After Gemini
 finishes its first message, the app waits up to 60 seconds for sustained
 microphone activity. If nobody responds, it returns to idle wake-word mode
 automatically.
 
-Once a normal-mode session has a real user response and remains active for at
+Once a normal or mimic session has a real user response and remains active for at
 least 60 seconds, practice is complete for that date and all remaining
 automatic starts are skipped. The completion date is saved in
 `state/daily_practice_date.txt`, so an application restart does not reset it.

@@ -4,6 +4,7 @@ import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from speak import (
     DEFAULT_DAILY_START_TIMES,
@@ -12,10 +13,29 @@ from speak import (
     next_daily_occurrence,
     next_scheduled_occurrence,
     parse_clock_time,
+    scheduled_session_mode,
 )
 
 
 class DailyScheduleTests(unittest.TestCase):
+    def test_alternates_by_calendar_day_including_month_and_year_boundaries(self):
+        for first_day in (
+            dt.date(2026, 11, 10),
+            dt.date(2026, 11, 30),
+            dt.date(2026, 12, 31),
+        ):
+            with self.subTest(first_day=first_day):
+                self.assertNotEqual(
+                    scheduled_session_mode(first_day),
+                    scheduled_session_mode(first_day + dt.timedelta(days=1)),
+                )
+                self.assertEqual(
+                    scheduled_session_mode(first_day),
+                    scheduled_session_mode(first_day + dt.timedelta(days=2)),
+                )
+        self.assertEqual(scheduled_session_mode(dt.date(2026, 11, 10)), "mimic")
+        self.assertEqual(scheduled_session_mode(dt.date(2026, 11, 11)), "prompt")
+
     def test_default_schedule_runs_hourly_from_1_pm_through_8_pm(self):
         self.assertEqual(
             DEFAULT_DAILY_START_TIMES,
@@ -60,6 +80,48 @@ class DailyScheduleTests(unittest.TestCase):
         result = next_scheduled_occurrence(now, DEFAULT_DAILY_START_TIMES)
 
         self.assertEqual(result, dt.datetime(2026, 8, 16, 15, 0, tzinfo=timezone))
+
+
+class ScheduledModeDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def run_schedule(self, day, hour=13, completed=False, state="idle"):
+        loop = object.__new__(AudioLoop)
+        loop.running = True
+        loop.state = state
+        loop.daily_start_times = DEFAULT_DAILY_START_TIMES
+        loop._daily_practice_completed_date = day if completed else None
+        loop._status = mock.Mock()
+
+        async def stop(*_args):
+            loop.running = False
+
+        loop.control_queue = mock.Mock(put=mock.AsyncMock(side_effect=stop))
+        now = dt.datetime.combine(day, dt.time(hour), tzinfo=dt.timezone(dt.timedelta(hours=9)))
+        with (
+            mock.patch("speak.dt.datetime") as clock,
+            mock.patch("speak.asyncio.sleep", side_effect=stop),
+        ):
+            clock.now.return_value.astimezone.return_value = now
+            await loop.schedule_daily_session()
+        return loop.control_queue.put
+
+    async def test_scheduled_mode_is_stable_across_hours_and_restarts(self):
+        for day, expected in (
+            (dt.date(2026, 11, 10), "mimic"),
+            (dt.date(2026, 11, 11), "prompt"),
+            (dt.date(2026, 11, 12), "mimic"),
+        ):
+            for hour in (13, 19):
+                with self.subTest(day=day, hour=hour):
+                    put = await self.run_schedule(day, hour)
+                    put.assert_awaited_once_with(("wake", expected, "daily-schedule"))
+
+    async def test_completed_mimic_day_skips_remaining_starts(self):
+        put = await self.run_schedule(dt.date(2026, 11, 10), completed=True)
+        put.assert_not_awaited()
+
+    async def test_busy_session_is_not_replaced_on_mimic_day(self):
+        put = await self.run_schedule(dt.date(2026, 11, 10), state="active")
+        put.assert_not_awaited()
 
 
 class ScheduledResponseTests(unittest.IsolatedAsyncioTestCase):
@@ -143,6 +205,29 @@ class DailyPracticeCompletionTests(unittest.IsolatedAsyncioTestCase):
             loop.state = "closing"
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_mimic_practice_completes_day_only_after_response_and_duration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "practice.txt"
+            loop = self.make_loop(state_path)
+            loop._session_mode = "mimic"
+            loop._session_user_responded = False
+            self.assertFalse(loop._maybe_mark_daily_practice_complete())
+            self.assertFalse(state_path.exists())
+
+            loop._session_user_responded = True
+            loop.daily_practice_min_seconds = 60
+            self.assertFalse(loop._maybe_mark_daily_practice_complete())
+            self.assertFalse(state_path.exists())
+
+            loop._session_active_started_at = loop._loop_time() - 61
+            task = asyncio.create_task(loop.monitor_daily_practice_completion())
+            await asyncio.sleep(0)
+            try:
+                self.assertEqual(load_daily_practice_date(state_path), dt.date.today())
+            finally:
+                loop.session_stop_event.set()
                 await task
 
 if __name__ == "__main__":
