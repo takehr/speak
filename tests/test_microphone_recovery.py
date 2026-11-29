@@ -21,6 +21,7 @@ class MicrophoneRecoveryTests(unittest.IsolatedAsyncioTestCase):
         loop.detector = FakeDetector()
         loop._status = lambda *_args, **_kwargs: None
         loop._voice_commands_suppressed = lambda: False
+        loop._model_audio_active_or_echo = lambda: False
         return loop
 
     async def test_retries_when_microphone_open_fails(self):

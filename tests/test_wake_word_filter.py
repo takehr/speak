@@ -20,6 +20,7 @@ def make_detector(*, active_seconds, min_confidence=0.80):
     detector.wake_min_active_seconds = 0.25
     detector.wake_min_rms = 45.0
     detector._wake_effective_rms = 45.0
+    detector._exit_requires_final = False
     detector._wake_noise_samples = deque(maxlen=47)
     detector._wake_observed_seconds = 0.0
     detector._wake_active_run_seconds = 0.0
@@ -36,6 +37,61 @@ def make_detector(*, active_seconds, min_confidence=0.80):
 
 
 class WakeWordFilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exit_is_quick_while_listening_and_confirmed_during_playback(self):
+        for phrase in ("hello", "see you"):
+            with self.subTest(phrase=phrase):
+                detector = make_detector(active_seconds=0.0)
+                detector.exit_word = phrase
+                self.assertEqual(detector._match_command(
+                    phrase, state="active", is_final=False,
+                ), "exit")
+
+                detector.last_trigger_at.clear()
+                detector.last_phrase_trigger_at.clear()
+                for text, final, confidence in (
+                    (phrase, False, 0.99),
+                    (phrase + " how are you", True, 0.99),
+                    (phrase, True, 0.20),
+                ):
+                    self.assertIsNone(detector._match_command(
+                        text, state="active", is_final=final,
+                        words=[{"word": word, "conf": confidence} for word in text.split()],
+                        require_final_exit=True,
+                    ))
+                self.assertEqual(detector._match_command(
+                    phrase, state="active", is_final=True,
+                    words=[{"word": word, "conf": 0.99} for word in phrase.split()],
+                    require_final_exit=True,
+                ), "exit")
+
+    async def test_repeated_hello_is_accepted_during_playback(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.exit_word = "hello"
+        self.assertEqual(detector._match_command(
+            "hello hello", state="active", is_final=True,
+            words=[{"word": "hello", "conf": 0.99}] * 2,
+            require_final_exit=True,
+        ), "exit")
+
+    async def test_playback_partial_cannot_trigger_exit_when_echo_guard_expires(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.exit_word = "hello"
+        detector.recognizer = mock.Mock()
+        detector.recognizer.AcceptWaveform.return_value = False
+        detector.recognizer.PartialResult.return_value = '{"partial": "hello"}'
+        chunk = bytes(CHUNK_SIZE * 2)
+        self.assertIsNone(detector.feed(chunk, state="active", require_final_exit=True))
+        self.assertIsNone(detector.feed(chunk, state="active", require_final_exit=False))
+
+        detector.recognizer.AcceptWaveform.return_value = True
+        detector.recognizer.Result.return_value = json.dumps({
+            "text": "hello how are you",
+            "result": [{"word": "hello", "conf": 0.99}],
+        })
+        self.assertIsNone(detector.feed(chunk, state="active"))
+        detector.recognizer.AcceptWaveform.return_value = False
+        self.assertEqual(detector.feed(chunk, state="active"), "exit")
+
     def observe_background(self, detector):
         # RMS values reported while the user was silent, all above the old 45 floor.
         for level in [171, 181, 282, 202, 177, 164] * 12:

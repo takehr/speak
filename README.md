@@ -184,9 +184,16 @@ server-side detector retaining the correct state. Short noises such as keyboard
 clicks are filtered without microphone-specific RMS tuning. The startup log
 shows `vad=client-webrtc-explicit` when this mode is active.
 
-With `--strict-turns`, microphone audio and voice commands are ignored until
-local Gemini playback finishes, followed by a 0.6-second echo grace period.
-Speak after that pause so the speaker output is not mistaken for your reply.
+With `--strict-turns`, conversation audio is not sent to Gemini until local
+playback finishes, followed by a 0.6-second echo grace period. Speak your
+conversation reply after that pause so speaker output is not mistaken for it.
+The exit word (`hello` in the Windows launcher) is still recognized locally
+during playback: say it on its own, then pause briefly for recognition to finish.
+During playback/echo, only a confident final result containing the exit phrase
+alone (or repeated) is accepted. Ordinary listening also accepts partial exit
+results for a quicker response. The exit command itself is not sent to Gemini.
+Speaker audio containing only the exit phrase can still cause a false exit;
+this local recognition filter is not acoustic echo cancellation.
 Gemini is instructed to ask at most one question per turn and wait for your reply.
 
 For troubleshooting, `--manual-vad` switches back to local RMS-based activity

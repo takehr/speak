@@ -586,6 +586,7 @@ class LocalCommandDetector:
         )
         self._wake_observed_seconds = 0.0
         self._wake_effective_rms = wake_min_rms
+        self._exit_requires_final = False
         self._wake_active_run_seconds = 0.0
         self._wake_max_active_seconds = 0.0
         self.last_trigger_at = {
@@ -617,6 +618,7 @@ class LocalCommandDetector:
         if hasattr(self.recognizer, "Reset"):
             self.recognizer.Reset()
         self._reset_wake_activity()
+        self._exit_requires_final = False
 
     def _reset_wake_activity(self):
         self._wake_active_run_seconds = 0.0
@@ -704,11 +706,23 @@ class LocalCommandDetector:
             ("wake", self.wake_word),
         )
 
-    def _match_command(self, text, state=None, is_final=False, words=None):
+    def _match_command(
+        self, text, state=None, is_final=False, words=None, require_final_exit=False
+    ):
         now = asyncio.get_running_loop().time()
         for command, phrase in self._commands_for_state(state):
             if not phrase_in_text(phrase, text):
                 continue
+            if command == "exit" and require_final_exit:
+                # Playback can leak into the mic. Accept an isolated exit phrase
+                # (or repetitions), never a partial word in the model's sentence.
+                repetitions = len(text.split()) // len(phrase.split())
+                if (
+                    not is_final
+                    or text != " ".join([phrase] * repetitions)
+                    or not self._phrase_confident_enough(phrase, words)
+                ):
+                    continue
             if command in self.WAKE_COMMANDS:
                 if not is_final:
                     continue
@@ -737,7 +751,10 @@ class LocalCommandDetector:
                 return command
         return None
 
-    def feed(self, pcm_bytes, state=None, rms=0.0):
+    def feed(self, pcm_bytes, state=None, rms=0.0, require_final_exit=False):
+        # Keep the stricter rule until this recognition segment ends, even if
+        # playback/echo suppression expires before its final result arrives.
+        self._exit_requires_final = self._exit_requires_final or require_final_exit
         if state in {"idle", None}:
             self._observe_wake_activity(pcm_bytes, rms)
         payloads = []
@@ -755,6 +772,7 @@ class LocalCommandDetector:
                 state=state,
                 is_final=is_final,
                 words=words,
+                require_final_exit=self._exit_requires_final,
             )
             if command is None:
                 continue
@@ -772,6 +790,7 @@ class LocalCommandDetector:
             return command
         if any(self._extract_result(payload)[1] for payload in payloads):
             self._reset_wake_activity()
+            self._exit_requires_final = False
         return None
 
 
@@ -1065,13 +1084,12 @@ class AudioLoop:
         return (
             self.local_output_active
             or self._loop_time() < self._voice_commands_suppressed_until
-            or (
-                self.strict_turns
-                and (
-                    self.assistant_speaking
-                    or self._loop_time() < self._model_audio_suppressed_until
-                )
-            )
+        )
+
+    def _model_audio_active_or_echo(self):
+        return (
+            self.assistant_speaking
+            or self._loop_time() < self._model_audio_suppressed_until
         )
 
     def _finish_assistant_audio_if_idle(self):
@@ -1671,8 +1689,9 @@ class AudioLoop:
                 self._status("microphone stream opened")
 
             # A read may straddle the end of playback/the echo grace period.
-            # Discard that entire chunk, even if input is allowed when it returns.
-            microphone_suppressed = self._voice_commands_suppressed()
+            # Do not send that chunk to Gemini; local exit recognition stays on.
+            commands_suppressed = self._voice_commands_suppressed()
+            model_audio_active = self._model_audio_active_or_echo()
             try:
                 data = await asyncio.to_thread(
                     self.audio_stream.read,
@@ -1697,14 +1716,21 @@ class AudioLoop:
                     f"microphone loop alive; state={self.state}; detector={detector_state}; rms={rms:.0f}"
                 )
 
-            microphone_suppressed = (
-                microphone_suppressed or self._voice_commands_suppressed()
+            commands_suppressed = (
+                commands_suppressed or self._voice_commands_suppressed()
             )
-            if microphone_suppressed:
+            model_audio_active = model_audio_active or self._model_audio_active_or_echo()
+            microphone_suppressed = commands_suppressed or (
+                self.strict_turns and model_audio_active
+            )
+            if commands_suppressed:
                 self.detector.reset()
                 command = None
             else:
-                command = self.detector.feed(data, state=self.state, rms=rms)
+                command = self.detector.feed(
+                    data, state=self.state, rms=rms,
+                    require_final_exit=model_audio_active,
+                )
             if command == "wake":
                 if self.state == "idle":
                     session_mode = "prompt" if self.no_auto_start_wake_word and not self.auto_start else "default"
@@ -1726,7 +1752,13 @@ class AudioLoop:
                     await self.control_queue.put(("wake", "silent", "voice"))
             elif command == "exit":
                 self._status("exit word detected from voice")
+                self._client_turn_audio.clear()
+                self.user_activity_active = False
+                self._user_activity_started_at = 0.0
+                if self.hybrid_turn_detector is not None:
+                    self.hybrid_turn_detector.reset()
                 await self.control_queue.put(("sleep", None, "voice"))
+                continue
 
             can_stream_audio = (
                 self.out_queue is not None
