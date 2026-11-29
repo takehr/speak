@@ -561,6 +561,7 @@ class LocalCommandDetector:
         wake_min_confidence=WAKE_COMMAND_MIN_CONFIDENCE,
         wake_min_rms=WAKE_COMMAND_MIN_RMS,
         wake_min_active_seconds=WAKE_COMMAND_MIN_ACTIVE_SECONDS,
+        status_callback=None,
     ):
         if vosk is None:
             raise RuntimeError("vosk is required. Install it with `pip install vosk`.")
@@ -572,6 +573,7 @@ class LocalCommandDetector:
             )
 
         self.logger = logger
+        self.status_callback = status_callback
         self.wake_word = normalize_phrase(wake_word)
         self.mimic_wake_word = normalize_phrase(mimic_wake_word)
         self.translate_wake_word = normalize_phrase(translate_wake_word)
@@ -586,7 +588,8 @@ class LocalCommandDetector:
         )
         self._wake_observed_seconds = 0.0
         self._wake_effective_rms = wake_min_rms
-        self._exit_requires_final = False
+        self._recognizer_mode = None
+        self._last_exit_diagnostic = None
         self._wake_active_run_seconds = 0.0
         self._wake_max_active_seconds = 0.0
         self.last_trigger_at = {
@@ -600,6 +603,29 @@ class LocalCommandDetector:
         self.model = vosk.Model(str(resolved))
         self.recognizer = vosk.KaldiRecognizer(self.model, SEND_SAMPLE_RATE)
         self.recognizer.SetWords(True)
+        self.exit_recognizer = self._create_exit_recognizer()
+        self.exit_turn_detector = self._create_exit_turn_detector()
+
+    def _create_exit_recognizer(self):
+        # Keep wake detection unrestricted. During a session, use a separate
+        # keyword decoder so a short exit word need not compete with full sentences.
+        # [unk] lets unrelated sounds be recognized as unknown instead of forcing
+        # every utterance into the exit phrase.
+        grammar = json.dumps([word for word in (self.exit_word, "[unk]") if word])
+        try:
+            recognizer = vosk.KaldiRecognizer(self.model, SEND_SAMPLE_RATE, grammar)
+        except Exception as exc:
+            self.logger.warning("exit keyword grammar unavailable; using full vocabulary: %s", exc)
+            recognizer = vosk.KaldiRecognizer(self.model, SEND_SAMPLE_RATE)
+        recognizer.SetWords(True)
+        return recognizer
+
+    def _create_exit_turn_detector(self):
+        # Vosk's general utterance endpoint can wait several seconds for a
+        # one-word command. Close it locally after a short speech pause.
+        return HybridTurnDetector(
+            start_seconds=0.06, end_seconds=0.30, max_turn_seconds=5.0,
+        )
 
     def _should_emit(self, command, now, phrase=None):
         last = self.last_trigger_at.get(command, 0.0)
@@ -615,10 +641,12 @@ class LocalCommandDetector:
         return True
 
     def reset(self):
-        if hasattr(self.recognizer, "Reset"):
-            self.recognizer.Reset()
+        for recognizer in (self.recognizer, self.exit_recognizer):
+            recognizer.Reset()
+        self.exit_turn_detector.reset()
         self._reset_wake_activity()
-        self._exit_requires_final = False
+        self._recognizer_mode = None
+        self._last_exit_diagnostic = None
 
     def _reset_wake_activity(self):
         self._wake_active_run_seconds = 0.0
@@ -752,16 +780,37 @@ class LocalCommandDetector:
         return None
 
     def feed(self, pcm_bytes, state=None, rms=0.0, require_final_exit=False):
-        # Keep the stricter rule until this recognition segment ends, even if
-        # playback/echo suppression expires before its final result arrives.
-        self._exit_requires_final = self._exit_requires_final or require_final_exit
+        checking_exit = state in {"connecting", "active"}
+        mode = ("exit-playback" if require_final_exit else "exit-listening") if checking_exit else "wake"
+        if mode != self._recognizer_mode:
+            # Discard the model's unfinished transcript after playback/echo ends.
+            # Otherwise its words can force the user's next hello to wait for
+            # a final result and fail the standalone-command check.
+            if checking_exit:
+                # A new decoder also drops acoustic feature state retained by
+                # Vosk Reset(), which can otherwise duplicate the previous word.
+                self.exit_recognizer = self._create_exit_recognizer()
+                self.exit_turn_detector = self._create_exit_turn_detector()
+            else:
+                self.recognizer.Reset()
+            self._recognizer_mode = mode
+            self._last_exit_diagnostic = None
+        recognizer = self.exit_recognizer if checking_exit else self.recognizer
         if state in {"idle", None}:
             self._observe_wake_activity(pcm_bytes, rms)
         payloads = []
-        if self.recognizer.AcceptWaveform(pcm_bytes):
-            payloads.append(self.recognizer.Result())
+        speech_ended = False
+        if checking_exit:
+            _started, speech_ended, _forced, _audio = self.exit_turn_detector.feed(pcm_bytes)
+        if recognizer.AcceptWaveform(pcm_bytes):
+            payloads.append(recognizer.Result())
+            if checking_exit:
+                self.exit_turn_detector.reset()
+        elif speech_ended:
+            payloads.append(recognizer.FinalResult())
+            recognizer.Reset()
         else:
-            payloads.append(self.recognizer.PartialResult())
+            payloads.append(recognizer.PartialResult())
 
         for payload in payloads:
             text, is_final, words = self._extract_result(payload)
@@ -772,8 +821,21 @@ class LocalCommandDetector:
                 state=state,
                 is_final=is_final,
                 words=words,
-                require_final_exit=self._exit_requires_final,
+                require_final_exit=require_final_exit,
             )
+            if checking_exit:
+                diagnostic = (text, is_final, command)
+                if diagnostic != self._last_exit_diagnostic:
+                    self._last_exit_diagnostic = diagnostic
+                    message = (
+                        f"exit recognition; transcript={text!r}; "
+                        f"result={'final' if is_final else 'partial'}; "
+                        f"playback={require_final_exit}; accepted={command == 'exit'}"
+                    )
+                    if self.status_callback is not None:
+                        self.status_callback(message)
+                    else:
+                        self.logger.info(message)
             if command is None:
                 continue
             result_type = "final" if is_final else "partial"
@@ -790,7 +852,6 @@ class LocalCommandDetector:
             return command
         if any(self._extract_result(payload)[1] for payload in payloads):
             self._reset_wake_activity()
-            self._exit_requires_final = False
         return None
 
 
@@ -968,6 +1029,7 @@ class AudioLoop:
             wake_min_confidence=self.wake_min_confidence,
             wake_min_rms=self.wake_min_rms,
             wake_min_active_seconds=self.wake_min_active_seconds,
+            status_callback=self._status,
         )
         self.hybrid_turn_detector = (
             HybridTurnDetector() if self.automatic_vad else None

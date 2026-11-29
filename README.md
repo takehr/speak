@@ -192,6 +192,18 @@ during playback: say it on its own, then pause briefly for recognition to finish
 During playback/echo, only a confident final result containing the exit phrase
 alone (or repeated) is accepted. Ordinary listening also accepts partial exit
 results for a quicker response. The exit command itself is not sent to Gemini.
+Exit recognition uses a separate decoder limited to the configured exit phrase
+and an unknown-word alternative, using Vosk's
+[grammar recognition API](https://github.com/alphacep/vosk-api/blob/master/python/example/test_words.py).
+The unrestricted wake decoder is only used outside active/connecting sessions.
+When playback and its echo grace period end, the exit decoder is recreated so old
+model speech cannot hold the next command in a final-result wait.
+Local WebRTC speech detection finalizes short exit utterances after roughly
+0.3 seconds of detected non-speech instead of waiting for Vosk's longer endpoint.
+This does not distinguish a user's voice from a speaker echo. Console lines
+starting with `exit recognition` show recognized text, partial/final status,
+playback state, and whether the command was accepted. If an exit is missed,
+keep those lines to distinguish recognition failures from rejected commands.
 Speaker audio containing only the exit phrase can still cause a false exit;
 this local recognition filter is not acoustic echo cancellation.
 Gemini is instructed to ask at most one question per turn and wait for your reply.

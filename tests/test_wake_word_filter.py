@@ -1,6 +1,7 @@
 import logging
 import json
 import unittest
+import tempfile
 from collections import deque
 from unittest import mock
 
@@ -10,6 +11,13 @@ from speak import CHUNK_SIZE, LocalCommandDetector
 def make_detector(*, active_seconds, min_confidence=0.80):
     detector = object.__new__(LocalCommandDetector)
     detector.logger = logging.getLogger("test-wake-word-filter")
+    detector.status_callback = None
+    detector.recognizer = mock.Mock()
+    detector.exit_recognizer = mock.Mock()
+    detector.exit_turn_detector = mock.Mock()
+    detector.exit_turn_detector.feed.return_value = (False, False, False, b"")
+    detector._create_exit_recognizer = mock.Mock(side_effect=lambda: detector.exit_recognizer)
+    detector._create_exit_turn_detector = mock.Mock(side_effect=lambda: detector.exit_turn_detector)
     detector.wake_word = "hello"
     detector.mimic_wake_word = "copy mode"
     detector.translate_wake_word = "translate"
@@ -20,7 +28,8 @@ def make_detector(*, active_seconds, min_confidence=0.80):
     detector.wake_min_active_seconds = 0.25
     detector.wake_min_rms = 45.0
     detector._wake_effective_rms = 45.0
-    detector._exit_requires_final = False
+    detector._recognizer_mode = None
+    detector._last_exit_diagnostic = None
     detector._wake_noise_samples = deque(maxlen=47)
     detector._wake_observed_seconds = 0.0
     detector._wake_active_run_seconds = 0.0
@@ -73,24 +82,76 @@ class WakeWordFilterTests(unittest.IsolatedAsyncioTestCase):
             require_final_exit=True,
         ), "exit")
 
-    async def test_playback_partial_cannot_trigger_exit_when_echo_guard_expires(self):
+    async def test_playback_history_is_reset_before_fresh_listening(self):
         detector = make_detector(active_seconds=0.0)
         detector.exit_word = "hello"
-        detector.recognizer = mock.Mock()
-        detector.recognizer.AcceptWaveform.return_value = False
-        detector.recognizer.PartialResult.return_value = '{"partial": "hello"}'
+        detector.exit_recognizer.AcceptWaveform.return_value = False
+        detector.exit_recognizer.PartialResult.side_effect = [
+            '{"partial": "hello"}',  # model playback; not accepted
+            '{"partial": ""}',       # fresh decoder after playback
+            '{"partial": "hello"}',  # user's fresh command
+        ]
         chunk = bytes(CHUNK_SIZE * 2)
         self.assertIsNone(detector.feed(chunk, state="active", require_final_exit=True))
         self.assertIsNone(detector.feed(chunk, state="active", require_final_exit=False))
-
-        detector.recognizer.AcceptWaveform.return_value = True
-        detector.recognizer.Result.return_value = json.dumps({
-            "text": "hello how are you",
-            "result": [{"word": "hello", "conf": 0.99}],
-        })
-        self.assertIsNone(detector.feed(chunk, state="active"))
-        detector.recognizer.AcceptWaveform.return_value = False
+        self.assertEqual(detector._create_exit_recognizer.call_count, 2)
+        self.assertEqual(detector._create_exit_turn_detector.call_count, 2)
         self.assertEqual(detector.feed(chunk, state="active"), "exit")
+
+    async def test_exit_uses_keyword_decoder_when_general_decoder_misses_hello(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.exit_word = "hello"
+        detector.recognizer.PartialResult.return_value = '{"partial": "yellow"}'
+        detector.exit_recognizer.AcceptWaveform.return_value = False
+        detector.exit_recognizer.PartialResult.return_value = '{"partial": "hello"}'
+        self.assertEqual(detector.feed(bytes(CHUNK_SIZE * 2), state="active"), "exit")
+        detector.recognizer.AcceptWaveform.assert_not_called()
+
+    async def test_idle_still_uses_unrestricted_wake_decoder(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.recognizer.AcceptWaveform.return_value = False
+        detector.recognizer.PartialResult.return_value = '{"partial": ""}'
+        self.assertIsNone(detector.feed(bytes(CHUNK_SIZE * 2), state="idle"))
+        detector.exit_recognizer.AcceptWaveform.assert_not_called()
+
+    async def test_unknown_exit_audio_is_rejected_and_diagnostic_is_not_repeated(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.exit_word = "hello"
+        detector.status_callback = mock.Mock()
+        detector.exit_recognizer.AcceptWaveform.return_value = False
+        detector.exit_recognizer.PartialResult.return_value = '{"partial": "[unk]"}'
+        for _ in range(3):
+            self.assertIsNone(detector.feed(bytes(CHUNK_SIZE * 2), state="active"))
+        detector.status_callback.assert_called_once()
+        self.assertIn("accepted=False", detector.status_callback.call_args.args[0])
+
+    async def test_constructs_separate_exit_grammar_with_unknown_alternative(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("speak.vosk") as vosk:
+            LocalCommandDetector(
+                model_path=directory, wake_word="gemini", mimic_wake_word="copy mode",
+                translate_wake_word="translate", exit_word="hello",
+                logger=logging.getLogger("test-exit-grammar"),
+            )
+        calls = vosk.KaldiRecognizer.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[0].args), 2)
+        self.assertEqual(json.loads(calls[1].args[2]), ["hello", "[unk]"])
+
+    async def test_short_pause_finalizes_exit_without_waiting_for_vosk_endpoint(self):
+        detector = make_detector(active_seconds=0.0)
+        detector.exit_word = "hello"
+        detector.exit_recognizer.AcceptWaveform.return_value = False
+        detector.exit_recognizer.PartialResult.return_value = '{"partial": "hello"}'
+        detector.exit_recognizer.FinalResult.return_value = json.dumps({
+            "text": "hello", "result": [{"word": "hello", "conf": 0.99}],
+        })
+        detector.exit_turn_detector.feed.side_effect = [
+            (True, False, False, b""), (False, True, False, b""),
+        ]
+        chunk = bytes(CHUNK_SIZE * 2)
+        self.assertIsNone(detector.feed(chunk, state="active", require_final_exit=True))
+        self.assertEqual(detector.feed(chunk, state="active", require_final_exit=True), "exit")
+        detector.exit_recognizer.FinalResult.assert_called_once()
 
     def observe_background(self, detector):
         # RMS values reported while the user was silent, all above the old 45 floor.
